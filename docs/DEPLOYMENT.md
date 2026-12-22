@@ -61,6 +61,14 @@ The GitHub Actions workflow `.github/workflows/keep-render-awake.yml` calls the 
 
 The workflow allows up to four minutes of retries plus a final request of up to 30 seconds for transient failures during startup or restarts. It logs the response body and final HTTP status and still fails if the API remains unavailable. A persistent `503` needs investigation in Render: check the API's deployment/runtime logs and the database status, including free database expiration. An application response containing `request_id` can be matched to the API's `request_failed` log entry. Confirm that `DATABASE_URL` points to the active database and that startup migrations completed. Pinging cannot restore an expired or suspended database.
 
+### Slow responses and reconnecting games
+
+The keep-awake workflow does not change gameplay latency or repair a browser's dropped connection. The client bounds API requests to 15 seconds, including reading the response body, so a stalled request releases the controls. It does not automatically replay gameplay actions: after an uncertain response it reads the saved state, avoiding duplicate rolls or picks. A transient practice-loading error preserves the saved-game reference and retries.
+
+Online rooms use HTTP snapshots every three seconds while the WebSocket is unavailable, with no overlapping fallback reads. Polling stops while the socket is healthy or the page is hidden; returning to the tab or coming back online refreshes the state and replaces a stale socket. Active-room HTTP reads use committed snapshots without taking a room write lock, so they can complete while an action is in flight. Mutations and completed-result archival still take locks.
+
+For a remaining slowdown, compare `/api/health` directly on Render and through the frontend, then inspect the affected request and WebSocket in browser Network tools and Render's CPU, memory, and database metrics. A quick health request alone does not establish that gameplay is fast. Render's free service can still sleep or restart; an always-on service removes idle wake-up delays, but application and database latency still need to be checked.
+
 The deployed API is `https://out-cricket-api.onrender.com`. The committed Vercel configuration proxies `/api/*` to this service. The manual instructions below remain useful if the deployment domains change later.
 
 Create a **Postgres** database in the same region as the backend. PostgreSQL 18 matches the local stack. Copy its **Internal Database URL** privately.

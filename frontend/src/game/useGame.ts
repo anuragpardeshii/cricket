@@ -3,7 +3,7 @@ import type { DraftRules } from '../components/DraftProgress';
 import type { Competition } from './types';
 import { useEffect, useRef, useState } from 'react';
 import { SLOTS } from './data';
-import { api, type Account, type BrowserSession } from '../api';
+import { api, ApiError, type Account, type BrowserSession } from '../api';
 import type { FeedEntry, MatchPlan, MomentumBar, Player, Screen, Side, Slot, Squad, XI } from './types';
 
 interface GameState extends DraftRules {
@@ -81,7 +81,7 @@ export function useGame() {
     if (rollInterval.current) clearInterval(rollInterval.current);
   }, []);
 
-  const reset = () => { if (pending.current) return; clearTimers(); sessionStorage.removeItem('out-game'); saved.current = null; setOpponentCount(0); update(freshState()); };
+  const reset = () => { if (pending.current) return; clearTimers(); sessionStorage.removeItem('out-game'); saved.current = null; setSyncNeeded(false); setOpponentCount(0); update(freshState()); };
   type SavedGame = { id: string; version: number; state: Partial<GameState>; opponentCount: number };
   const saved = useRef<SavedGame | null>(null);
   useTurnFeedback(state.screen==='draft'&&state.turn==='you',saved.current?`${saved.current.id}:${state.pickNumber}`:undefined);
@@ -91,23 +91,61 @@ export function useGame() {
   const [account, setAccount] = useState<Account | null>(null);
   const [ready, setReady] = useState(false);
   const [opponentCount, setOpponentCount] = useState(0);
+  const [syncNeeded, setSyncNeeded] = useState(false);
   const load = (game: SavedGame) => {
     saved.current = game; sessionStorage.setItem('out-game', game.id); setOpponentCount(game.opponentCount);
     update({ ...game.state, opponentName: 'AI', opponentJoined: true, selectedId: null,
       opponentXI: game.state.opponentXI ?? {}, opponentThinking: game.state.turn === 'opp', rolling: false,
       ...(game.state.resultViewed ? {screen: 'result' as const} : {}) });
   };
-  useEffect(() => { let active = true;
-    api<BrowserSession>('/auth/me').then(async a => {
-      if (!active) return;
-      setAccount(a.user ? { user: a.user, csrf: a.csrf } : null);
-      const id = sessionStorage.getItem('out-game');
-      if (id) {
-        try { const game = await api<SavedGame>(`/games/${id}`); if (active && !game.state.abandoned) { load(game); if (game.state.match) schedule(applyEntry, 700); } else if (game.state.abandoned) sessionStorage.removeItem('out-game'); }
-        catch { sessionStorage.removeItem('out-game'); }
-      }
-    }).catch(() => {}).finally(() => { if (active) setReady(true); });
-    return () => { active = false; };
+  useEffect(() => {
+    let active = true; let restoring = false; let finished = false; let attempts = 0;
+    let retry: ReturnType<typeof setTimeout>;
+    const controller = new AbortController();
+    const restore = async () => {
+      if (!active || restoring || finished) return;
+      restoring = true;
+      clearTimeout(retry);
+      try {
+        const a = await api<BrowserSession>('/auth/me', undefined, { signal: controller.signal });
+        if (!active) return;
+        setAccount(a.user ? { user: a.user, csrf: a.csrf } : null);
+        const id = sessionStorage.getItem('out-game');
+        if (id) {
+          try {
+            const game = await api<SavedGame>(`/games/${id}`, undefined, { signal: controller.signal });
+            if (!active) return;
+            if (game.state.abandoned) sessionStorage.removeItem('out-game');
+            else { load(game); if (game.state.match && !game.state.resultViewed) schedule(applyEntry, 700); }
+          } catch (error) {
+            if (!active) return;
+            if (!(error instanceof ApiError) || ![401, 403, 404].includes(error.status)) throw error;
+            sessionStorage.removeItem('out-game');
+          }
+        }
+        if (active) { finished = true; update({ toast: null }); setReady(true); }
+      } catch (error) {
+        if (!active) return;
+        if (error instanceof ApiError && [401, 403].includes(error.status)) {
+          sessionStorage.removeItem('out-game'); finished = true;
+          update({ toast: error.status === 401 ? null : error.message }); setReady(true);
+        } else {
+          update({ toast: 'Connection interrupted. Reconnecting to your saved game…' });
+          retry = setTimeout(() => { void restore(); }, Math.min(10000, 1000 * 2 ** Math.min(attempts++, 4)));
+        }
+      } finally { restoring = false; }
+    };
+    const resume = () => { if (document.visibilityState !== 'hidden') void restore(); };
+    window.addEventListener('online', resume);
+    window.addEventListener('focus', resume);
+    document.addEventListener('visibilitychange', resume);
+    void restore();
+    return () => {
+      active = false; clearTimeout(retry); controller.abort();
+      window.removeEventListener('online', resume);
+      window.removeEventListener('focus', resume);
+      document.removeEventListener('visibilitychange', resume);
+    };
   }, []);
   const request = async (fn: () => Promise<void>) => {
     if (pending.current) return;
@@ -116,24 +154,43 @@ export function useGame() {
     finally { pending.current = false; setBusy(false); }
   };
   useEffect(() => {
-    if (state.screen !== 'draft' || state.turn !== 'opp') return;
+    if (state.screen !== 'draft' && !syncNeeded) return;
     let active = true; let checking = false;
-    const timer = setInterval(async () => {
+    const controller = new AbortController();
+    const check = async () => {
       const previous = saved.current;
-      if (pending.current || checking || !previous) return;
+      if (!active || pending.current || checking || !previous || document.visibilityState === 'hidden') return;
       checking = true;
       try {
-        const game = await api<SavedGame>(`/games/${previous.id}`);
-        if (active && !pending.current && saved.current?.id === game.id && game.version > saved.current.version) load(game);
+        const game = await api<SavedGame>(`/games/${previous.id}`, undefined, { signal: controller.signal });
+        if (!active || pending.current || saved.current?.id !== game.id) return;
+        if (game.version > saved.current.version) {
+          const startPlayback = current.current.screen !== 'match' && game.state.screen === 'match' && !game.state.resultViewed;
+          if (game.state.abandoned) reset();
+          else { load(game); if (startPlayback) schedule(applyEntry, 700); }
+          if (syncNeeded) update({ toast: null });
+        }
+        setSyncNeeded(false);
       } catch { /* Keep the persisted turn and retry on the next poll. */ }
       finally { checking = false; }
-    }, 750);
-    return () => { active = false; clearInterval(timer); };
-  }, [state.screen, state.turn]);
+    };
+    const timer = setInterval(() => { if (state.turn === 'opp' || syncNeeded) void check(); }, 750);
+    const resume = () => { void check(); };
+    window.addEventListener('online', resume);
+    window.addEventListener('focus', resume);
+    document.addEventListener('visibilitychange', resume);
+    if (syncNeeded) void check();
+    return () => {
+      active = false; clearInterval(timer); controller.abort();
+      window.removeEventListener('online', resume);
+      window.removeEventListener('focus', resume);
+      document.removeEventListener('visibilitychange', resume);
+    };
+  }, [state.screen, state.turn, syncNeeded]);
   const startPractice = (preset?: string | null, rulesVersion: 1 | 2 = 2) => request(async () => {
     if (!account) await api<BrowserSession>('/auth/guest', {});
     const game = await api<SavedGame>('/games', { ...(preset ? { preset } : {}), draft_rules_version: rulesVersion });
-    clearTimers();
+    clearTimers(); setSyncNeeded(false);
     update(freshState());
     load(game);
   });
@@ -141,9 +198,12 @@ export function useGame() {
     if (!saved.current) throw new Error('Start a practice game first');
     try {
       const game = await api<SavedGame>(`/games/${saved.current.id}/actions`, { action, version: saved.current.version, ...extra });
+      setSyncNeeded(false);
       if (apply) load(game); return game;
     } catch (error) {
-      load(await api<SavedGame>(`/games/${saved.current.id}`));
+      // Release the action controls immediately; recover by reading state,
+      // never by replaying a roll/pick whose response may have been lost.
+      setSyncNeeded(true);
       throw error;
     }
   };

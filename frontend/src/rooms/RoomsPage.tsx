@@ -28,46 +28,52 @@ export function RoomsPage(){
  const [editingName,setEditingName]=useState(false); const [guideOpen,setGuideOpen]=useState(false);
  const [rolling,setRolling]=useState(false); const [selected,setSelected]=useState<string|null>(null); const [clock,setClock]=useState(Date.now()/1000); const offset=useRef(0); const pending=useRef(false);
  const ignoredRooms=useRef(new Set<string>());
- const clearRoom=()=>{if(room)ignoredRooms.current.add(room.id);setExitOpen(false);setEditingName(false);setSelected(null);setRoom(null);setPreviewId(null);sessionStorage.removeItem('out-online-room')};
+ const latestRoom=useRef<Room|null>(null);
+ const clearRoom=()=>{if(latestRoom.current)ignoredRooms.current.add(latestRoom.current.id);latestRoom.current=null;setExitOpen(false);setEditingName(false);setSelected(null);setRoom(null);setPreviewId(null);sessionStorage.removeItem('out-online-room')};
  const handleError=(e:unknown)=>{setError((e as Error).message);if(e instanceof ApiError && [401,403,404].includes(e.status))clearRoom()};
- const load=(r:Room)=>{if(ignoredRooms.current.has(r.id))return;offset.current=r.serverTime-Date.now()/1000;setRoom(current=>current?.id===r.id&&(current.version>r.version||(current.version===r.version&&current.serverTime>r.serverTime))?current:r);sessionStorage.setItem('out-online-room',r.id)};
+ const load=(r:Room)=>{const current=latestRoom.current;if(ignoredRooms.current.has(r.id)||(current?.id===r.id&&(current.version>r.version||(current.version===r.version&&current.serverTime>r.serverTime))))return;latestRoom.current=r;offset.current=r.serverTime-Date.now()/1000;setRoom(r);sessionStorage.setItem('out-online-room',r.id)};
  const connection=useRoomConnection(room?.id,load,handleError);
  useEffect(()=>{
-  let active=true; let retry:ReturnType<typeof setTimeout>|undefined; let attempts=0;
+  let active=true; let restoring=false; let finished=false; let retry:ReturnType<typeof setTimeout>|undefined; let attempts=0;
+  const controller=new AbortController(); const options={signal:controller.signal};
   const restore=async()=>{
+   if(!active||restoring||finished)return;
+   restoring=true;clearTimeout(retry);
    try{
     let identity:BrowserSession;
-    try{identity=await api<BrowserSession>('/auth/me')}
-    catch(e){if(!(e instanceof ApiError)||e.status!==401)throw e;identity=await api<BrowserSession>('/auth/guest',{})}
+    try{identity=await api<BrowserSession>('/auth/me',undefined,options)}
+    catch(e){if(!(e instanceof ApiError)||e.status!==401)throw e;identity=await api<BrowserSession>('/auth/guest',{},options)}
     if(!active)return;
     setName(current=>current||identity.user?.username||'');
     const invitation=new URLSearchParams(location.search).get('code');
     if(invitation&&/^[A-Z2-9]{4}$/.test(invitation)){
-      const invited=await api<Room>('/rooms/join',{code:invitation});
-      if(!active)return;load(invited);history.replaceState(null,'','/rooms');setReady(true);return;
+      const invited=await api<Room>('/rooms/join',{code:invitation},options);
+      if(!active)return;load(invited);history.replaceState(null,'','/rooms');finished=true;setError('');setReady(true);return;
     }
     const id=sessionStorage.getItem('out-online-room');
     if(id){
-     try{const r=await api<Room>(`/rooms/${id}`);if(!active)return;load(r)}
+     try{const r=await api<Room>(`/rooms/${id}`,undefined,options);if(!active)return;load(r)}
      catch(e){
       if(!active)return;
       if(e instanceof ApiError&&[401,403,404].includes(e.status))sessionStorage.removeItem('out-online-room');
       else throw e;
      }
     }
-    if(active){setError('');setReady(true)}
+    if(active){finished=true;setError('');setReady(true)}
    }catch(e){
     if(!active)return;
-    if(e instanceof ApiError&&[401,403,404,409].includes(e.status)){setError(e.message);setReady(true);return}
+    if(e instanceof ApiError&&[401,403,404,409].includes(e.status)){finished=true;setError(e.message);setReady(true);return}
     setError('Connection interrupted. Reconnecting to the game…');
-    retry=setTimeout(()=>{void restore()},Math.min(30000,1000*2**Math.min(attempts++,5)));
-   }
+    retry=setTimeout(()=>{void restore()},Math.min(10000,1000*2**Math.min(attempts++,4)));
+   }finally{restoring=false}
   };
+  const resume=()=>{if(document.visibilityState!=='hidden')void restore()};
+  window.addEventListener('online',resume);window.addEventListener('focus',resume);document.addEventListener('visibilitychange',resume);
   void restore();
-  return()=>{active=false;clearTimeout(retry)};
+  return()=>{active=false;clearTimeout(retry);controller.abort();window.removeEventListener('online',resume);window.removeEventListener('focus',resume);document.removeEventListener('visibilitychange',resume)};
  },[]);
  useEffect(()=>{const timer=setInterval(()=>setClock(Date.now()/1000+offset.current),500);return()=>clearInterval(timer)},[]);
- const send=async(path:string,body:unknown)=>{if(pending.current)return;pending.current=true;setBusy(true);setError('');try{load(await api<Room>(path,body))}catch(e){handleError(e);if(room){try{load(await api<Room>(`/rooms/${room.id}`))}catch{ /* Keep the actionable original error. */ }}}finally{pending.current=false;setBusy(false)}};
+ const send=async(path:string,body:unknown)=>{if(pending.current)return;pending.current=true;setBusy(true);setError('');try{load(await api<Room>(path,body))}catch(e){handleError(e);if(room){void api<Room>(`/rooms/${room.id}`).then(r=>{if(latestRoom.current?.id===room.id)load(r)}).catch(()=>{ /* Keep the actionable original error. */ })}}finally{pending.current=false;setBusy(false)}};
  const act=(action:string,extra={})=>room&&send(`/rooms/${room.id}/actions`,{action,version:room.version,...(['roll','pick'].includes(action)?{draft_revision:room.state.draftRevision??0}:{}),...extra});
  const rollSquad=async()=>{if(!room||pending.current)return;setRolling(true);setSelected(null);try{await act('roll')}finally{setRolling(false)}};
  const exitRoom=async()=>{if(!room||pending.current)return;pending.current=true;setBusy(true);try{if(room.state.phase!=='expired')await api(`/rooms/${room.id}/exit`,{});clearRoom();setExitOpen(false);if(exitHome||room.state.phase==='complete')window.location.assign('/')}catch(e){handleError(e)}finally{pending.current=false;setBusy(false)}};

@@ -15,6 +15,21 @@ from app.main import app
 from test_preflight import clean, client, ready_room, room_for
 
 
+def test_room_read_does_not_wait_for_an_in_flight_mutation():
+    from sqlalchemy import select
+    a=client(); room=room_for(a,2)
+    with Session.begin() as session:
+        row=session.scalar(select(Room).where(Room.id==room['id']).with_for_update())
+        # Another request is still editing this room. Reads should return the
+        # committed snapshot instead of waiting and hitting the lock timeout.
+        row.version+=1
+        session.flush()
+        response=a.get(f"/api/rooms/{room['id']}")
+        assert response.status_code==200,response.text
+        assert response.json()['version']==room['version']
+    assert a.get(f"/api/rooms/{room['id']}").json()['version']==room['version']+1
+
+
 def test_readiness_is_personal_required_and_can_be_withdrawn():
     a,b,outsider=[client(n) for n in ['alice','bob','eve']]
     room=room_for(a,4); path=f"/api/rooms/{room['id']}"

@@ -14,22 +14,65 @@ export function useRoomConnection(roomId: string | undefined, onRoom: (room: Roo
     setVoiceAvailable(false);
     setStatus('connecting');
     if (!roomId) return;
+    const lifetime = new AbortController();
     let stopped = false;
+    let live = false;
+    let polling = false;
     let socket: WebSocket | undefined;
+    let connectionRequest: AbortController | undefined;
     let retry: ReturnType<typeof setTimeout> | undefined;
-    let watchdog: ReturnType<typeof setInterval> | undefined;
     let attempts = 0;
+    let generation = 0;
     let lastMessage = 0;
+
+    const closeSocket = () => {
+      if (!socket) return;
+      socket.onopen = socket.onmessage = socket.onclose = socket.onerror = null;
+      socket.close();
+      socket = undefined;
+    };
+    const stop = () => {
+      stopped = true; generation++;
+      clearTimeout(retry);
+      connectionRequest?.abort();
+      lifetime.abort();
+      closeSocket();
+    };
+    const denied = (error: unknown) => {
+      if (!(error instanceof ApiError) || ![401, 403, 404].includes(error.status)) return false;
+      stop();
+      callbacks.current.onError(error);
+      return true;
+    };
+    // Keep a usable, current room even if the network blocks WebSockets.
+    // One request at a time; healthy sockets need no background HTTP polling.
+    const refresh = async () => {
+      if (stopped || polling || document.visibilityState === 'hidden') return;
+      polling = true;
+      try {
+        const room = await api<Room>(`/rooms/${roomId}`, undefined, { signal: lifetime.signal });
+        if (!stopped) callbacks.current.onRoom(room);
+      } catch (error) {
+        if (!stopped) denied(error);
+      } finally { polling = false; }
+    };
     const schedule = () => {
       if (stopped) return;
+      live = false;
       setStatus('reconnecting');
-      const delay = Math.min(30000, 1000 * 2 ** Math.min(attempts++, 5)) + Math.random() * 500;
+      clearTimeout(retry);
+      const delay = Math.min(10000, 1000 * 2 ** Math.min(attempts++, 4)) + Math.random() * 500;
       retry = setTimeout(() => { void connect(); }, delay);
+      void refresh();
     };
     const connect = async () => {
+      if (stopped || connectionRequest || socket) return;
+      const attempt = ++generation;
+      const request = new AbortController();
+      connectionRequest = request;
       try {
-        const connection = await api<Connection>(`/rooms/${roomId}/connection`, {});
-        if (stopped) return;
+        const connection = await api<Connection>(`/rooms/${roomId}/connection`, {}, { signal: request.signal });
+        if (stopped || attempt !== generation) return;
         setVoiceAvailable(connection.voiceAvailable);
         const url = new URL(connection.url, window.location.href);
         url.protocol = url.protocol === 'http:' || url.protocol === 'ws:' ? 'ws:' : 'wss:';
@@ -37,45 +80,70 @@ export function useRoomConnection(roomId: string | undefined, onRoom: (room: Roo
         socket = current;
         lastMessage = Date.now();
         current.onopen = () => {
-          if (stopped) { current.close(); return; }
+          if (stopped || socket !== current) return;
           // Tickets travel in frames, never URLs or browser storage.
           current.send(JSON.stringify({ type: 'authenticate', ticket: connection.ticket }));
         };
         current.onmessage = event => {
-          if (stopped) return;
+          if (stopped || socket !== current) return;
           try {
             const message = JSON.parse(event.data);
             if (message.type !== 'room' && message.type !== 'heartbeat') return;
-            lastMessage = Date.now(); attempts = 0; setStatus('live');
+            lastMessage = Date.now(); attempts = 0; live = true; setStatus('live');
             if (message.type === 'room') callbacks.current.onRoom(message.room as Room);
-          } catch { current.close(); }
+          } catch { reconnect(); }
         };
-        watchdog = setInterval(() => {
-          if (Date.now() - lastMessage > 25000) current.close();
-          else if (current.readyState === WebSocket.OPEN) current.send(JSON.stringify({ type: 'ping' }));
-        }, 10000);
         current.onclose = event => {
-          clearInterval(watchdog);
-          if (stopped) return;
+          if (stopped || socket !== current) return;
+          socket = undefined;
           if (event.code === 4403) {
-            stopped = true;
-            callbacks.current.onError(new ApiError('You have left or been removed from this room.', 403));
+            denied(new ApiError('You have left or been removed from this room.', 403));
           } else {
-            // 4401 can mean the short-lived ticket expired in transit. Request a
-            // fresh one; the HTTP endpoint will reject an actually expired session.
+            // An expired ticket needs a new ticket, not a page reload.
             schedule();
           }
         };
+        current.onerror = () => { if (socket === current) reconnect(); };
       } catch (error) {
-        if (stopped) return;
-        if (error instanceof ApiError && [401, 403, 404].includes(error.status)) {
-          stopped = true; callbacks.current.onError(error);
-        } else schedule();
+        if (!stopped && attempt === generation && !denied(error)) schedule();
+      } finally {
+        if (connectionRequest === request) connectionRequest = undefined;
       }
     };
+    const reconnect = () => {
+      if (stopped) return;
+      generation++;
+      connectionRequest?.abort();
+      connectionRequest = undefined;
+      closeSocket();
+      schedule();
+    };
+    const resume = () => {
+      if (stopped || document.visibilityState === 'hidden') return;
+      void refresh();
+      if (!live || Date.now() - lastMessage > 15000) {
+        reconnect();
+        clearTimeout(retry);
+        void connect();
+      }
+    };
+    const watchdog = setInterval(() => {
+      if (stopped || !socket) return;
+      if (Date.now() - lastMessage > 25000) reconnect();
+      else if (socket.readyState === WebSocket.OPEN) {
+        try { socket.send(JSON.stringify({ type: 'ping' })); } catch { reconnect(); }
+      }
+    }, 10000);
+    const fallback = setInterval(() => { if (!live) void refresh(); }, 3000);
+    window.addEventListener('online', resume);
+    window.addEventListener('focus', resume);
+    document.addEventListener('visibilitychange', resume);
     void connect();
     return () => {
-      stopped = true; clearTimeout(retry); clearInterval(watchdog); socket?.close();
+      stop(); clearInterval(watchdog); clearInterval(fallback);
+      window.removeEventListener('online', resume);
+      window.removeEventListener('focus', resume);
+      document.removeEventListener('visibilitychange', resume);
     };
   }, [roomId]);
   return { status, voiceAvailable };
