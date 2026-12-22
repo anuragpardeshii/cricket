@@ -59,6 +59,8 @@ The Blueprint starts on Render's free plans. You can choose paid plans in the re
 
 The GitHub Actions workflow `.github/workflows/keep-render-awake.yml` calls the database-backed health endpoint every ten minutes. Scheduled workflows run from the default branch and can be delayed by GitHub, so this is a demo-tier convenience rather than an availability guarantee. Render can still restart a free instance, and a free Render PostgreSQL database still expires under Render's current free-plan rules. Upgrade both resources for durable hosting.
 
+The workflow allows up to four minutes of retries plus a final request of up to 30 seconds for transient failures during startup or restarts. It logs the response body and final HTTP status and still fails if the API remains unavailable. A persistent `503` needs investigation in Render: check the API's deployment/runtime logs and the database status, including free database expiration. An application response containing `request_id` can be matched to the API's `request_failed` log entry. Confirm that `DATABASE_URL` points to the active database and that startup migrations completed. Pinging cannot restore an expired or suspended database.
+
 The deployed API is `https://out-cricket-api.onrender.com`. The committed Vercel configuration proxies `/api/*` to this service. The manual instructions below remain useful if the deployment domains change later.
 
 Create a **Postgres** database in the same region as the backend. PostgreSQL 18 matches the local stack. Copy its **Internal Database URL** privately.

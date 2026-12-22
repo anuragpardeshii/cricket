@@ -16,7 +16,16 @@ concurrency:
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 6
     steps:
       - name: Wake API and verify database readiness
-        run: curl --fail --show-error --silent --max-time 90 --retry 2 --retry-delay 10 https://out-cricket-api.onrender.com/api/health
+        # A sleeping free service can take about a minute to start. Allow up to
+        # four minutes of retries, plus the final request, for startup/restarts.
+        # Keep failing on a persistent outage and include the response in logs.
+        run: |
+          curl --fail-with-body --show-error --silent \
+            --connect-timeout 10 --max-time 30 \
+            --retry 24 --retry-delay 10 --retry-max-time 240 \
+            --retry-connrefused \
+            --write-out '\nFinal HTTP status: %{http_code}\n' \
+            https://out-cricket-api.onrender.com/api/health
