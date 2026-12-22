@@ -43,11 +43,15 @@ class RoomAction(Strict):
     player_id:str|None=Field(default=None,max_length=16)
     slot_id:str|None=Field(default=None,max_length=8)
     order:list[str]|None=Field(default=None,min_length=11,max_length=11)
-def locked(session,room_id,user_id):
-    room=session.scalar(select(Room).where(Room.id==str(room_id)).with_for_update())
+def room_for_member(session,room_id,user_id,*,for_update=False):
+    query=select(Room).where(Room.id==str(room_id))
+    if for_update: query=query.with_for_update().execution_options(populate_existing=True)
+    room=session.scalar(query)
     if room and user_id in room.state.get('removedUsers',[]): raise HTTPException(403,'You have exited or been removed from this room.')
     if not room or not any(m['uid']==user_id for m in room.state['members']): raise HTTPException(404,'Room not found')
     return room
+def locked(session,room_id,user_id):
+    return room_for_member(session,room_id,user_id,for_update=True)
 @router.post('',status_code=201)
 def create(body:CreateRoom,auth=Depends(authenticated),session=Depends(db)):
     limit('room-create:'+auth.user_id,10,3600)
@@ -132,8 +136,13 @@ def rename(room_id:UUID,body:Rename,auth=Depends(authenticated),session=Depends(
 
 @router.get('/{room_id}')
 def get(room_id:UUID,auth=Depends(authenticated),session=Depends(db)):
-    room=locked(session,room_id,auth.user_id)
-    if room.state['phase']=='complete': archive_room(session,room); session.commit()
+    # Reads can use the latest committed state while a pick/simulation is in
+    # flight. Only result archival needs to serialize with room mutations.
+    room=room_for_member(session,room_id,auth.user_id)
+    if room.state['phase']=='complete':
+        room=locked(session,room_id,auth.user_id)
+        if room.state['phase']=='complete': archive_room(session,room)
+        session.commit()
     return rooms.project(room,auth.user_id,time.time())
 @router.post('/{room_id}/actions')
 def action(room_id:UUID,body:RoomAction,auth=Depends(authenticated),session=Depends(db)):
