@@ -19,13 +19,24 @@ jobs:
     timeout-minutes: 6
     steps:
       - name: Wake API and verify database readiness
-        # A sleeping free service can take about a minute to start. Allow up to
-        # four minutes of retries, plus the final request, for startup/restarts.
-        # Keep failing on a persistent outage and include the response in logs.
+        # Use the game's uncached API proxy: the direct Render hostname can
+        # challenge GitHub runner IPs even while the application is healthy.
+        # Back off between retries and respect Retry-After on transient errors.
         run: |
-          curl --fail-with-body --show-error --silent \
+          response="${RUNNER_TEMP}/cricket-health.json"
+          if ! http_status=$(curl --fail-with-body --show-error --silent \
             --connect-timeout 10 --max-time 30 \
-            --retry 24 --retry-delay 10 --retry-max-time 240 \
-            --retry-connrefused \
-            --write-out '\nFinal HTTP status: %{http_code}\n' \
-            https://out-cricket-api.onrender.com/api/health
+            --retry 8 --retry-max-time 240 --retry-connrefused \
+            --output "$response" --write-out '%{http_code}' \
+            https://out-khaki-pi.vercel.app/api/health); then
+            echo "::error::API health request failed (HTTP ${http_status}). Check the frontend proxy, Render service, and database."
+            jq -c '{status, detail, request_id}' "$response" 2>/dev/null || \
+              echo 'Health endpoint returned no JSON diagnostic; inspect hosting logs.'
+            exit 1
+          fi
+
+          if [ "$http_status" != '200' ] || ! jq -e 'type == "object" and .status == "ok"' "$response" >/dev/null; then
+            echo "::error::Unexpected health response (HTTP ${http_status}); expected JSON with status=ok."
+            exit 1
+          fi
+          echo 'API and database are ready (HTTP 200, status=ok).'
