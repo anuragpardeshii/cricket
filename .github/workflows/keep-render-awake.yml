@@ -19,24 +19,61 @@ jobs:
     timeout-minutes: 6
     steps:
       - name: Wake API and verify database readiness
-        # Use the game's uncached API proxy: the direct Render hostname can
-        # challenge GitHub runner IPs even while the application is healthy.
-        # Back off between retries and respect Retry-After on transient errors.
+        # The proxy can also forward Render's Cloudflare browser challenge.
+        # Scheduled warm-ups report that as inconclusive; manual checks stay strict.
         run: |
           response="${RUNNER_TEMP}/cricket-health.json"
-          if ! http_status=$(curl --fail-with-body --show-error --silent \
+          headers="${RUNNER_TEMP}/cricket-health.headers"
+          : > "$response"
+          : > "$headers"
+          curl_exit=0
+          # Bound the whole operation, including Retry-After sleeps, below the
+          # job timeout so the result can always be classified and summarized.
+          http_status=$(timeout 300s curl --fail-with-body --show-error --silent \
             --connect-timeout 10 --max-time 30 \
             --retry 8 --retry-max-time 240 --retry-connrefused \
+            --suppress-connect-headers --dump-header "$headers" \
             --output "$response" --write-out '%{http_code}' \
-            https://out-khaki-pi.vercel.app/api/health); then
-            echo "::error::API health request failed (HTTP ${http_status}). Check the frontend proxy, Render service, and database."
-            jq -c '{status, detail, request_id}' "$response" 2>/dev/null || \
-              echo 'Health endpoint returned no JSON diagnostic; inspect hosting logs.'
+            https://out-khaki-pi.vercel.app/api/health) || curl_exit=$?
+          http_status="${http_status:-000}"
+
+          if [ "$curl_exit" -eq 0 ] && [ "$http_status" = '200' ] && \
+            jq -e -s 'length == 1 and (.[0] | type == "object" and .status == "ok")' "$response" >/dev/null 2>&1; then
+            echo 'API and database are ready (HTTP 200, status=ok).'
+            echo 'API and database readiness confirmed (HTTP 200, status=ok).' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # curl keeps headers from every retry. Only downgrade a known browser
+          # challenge, possibly followed by a timeout. Any other HTTP response
+          # (including 5xx, plain 429, or malformed 200) keeps the check failing.
+          # A timeout with no challenge evidence is also a real failure.
+          if [[ "$curl_exit" =~ ^(22|28|124)$ ]] && awk '
+            function check_response() {
+              if (status == "") return
+              if ((status == 403 || status == 429) && challenged) seen = 1
+              else unexpected = 1
+            }
+            /^HTTP\// { check_response(); status = $2; sub(/\r$/, "", status); challenged = 0 }
+            tolower($1) == "cf-mitigated:" {
+              value = tolower($2); sub(/\r$/, "", value)
+              if (value == "challenge") challenged = 1
+            }
+            END { check_response(); exit !(seen && !unexpected) }
+          ' "$headers"; then
+            message='Cloudflare blocked the automated warm-up with a browser challenge. API/database health is UNKNOWN; wake-up is not confirmed. Check the game in a browser and inspect Render if this persists.'
+            echo "$message" >> "$GITHUB_STEP_SUMMARY"
+            if [ "$GITHUB_EVENT_NAME" = 'schedule' ]; then
+              echo "::warning::$message"
+              exit 0
+            fi
+            echo "::error::$message"
             exit 1
           fi
 
-          if [ "$http_status" != '200' ] || ! jq -e 'type == "object" and .status == "ok"' "$response" >/dev/null; then
-            echo "::error::Unexpected health response (HTTP ${http_status}); expected JSON with status=ok."
-            exit 1
-          fi
-          echo 'API and database are ready (HTTP 200, status=ok).'
+          message="API readiness check failed (HTTP ${http_status}, curl exit ${curl_exit}); expected HTTP 200 and JSON with status=ok. Check the frontend proxy, Render service, and database."
+          echo "::error::$message"
+          echo "$message" >> "$GITHUB_STEP_SUMMARY"
+          jq -c -s 'if length == 1 and (.[0] | type == "object") then .[0] | {status, detail, request_id} else error("No JSON diagnostic") end' "$response" 2>/dev/null || \
+            echo 'Health endpoint returned no JSON diagnostic; inspect hosting logs.'
+          exit 1
